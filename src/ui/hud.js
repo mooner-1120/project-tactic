@@ -87,7 +87,7 @@ export class Hud {
 
   // ---------------- 프레임 업데이트 ----------------
   update(g, cam) {
-    const p = g.player, now = g.now, m = g.match;
+    const p = g.player, now = g.now, m = g.match, T = p.team;
     const t = performance.now();
     if (t > this.msgUntil) this.el['center-msg'].style.opacity = 0;
     if (t > this.toastUntil) this.el.toast.style.opacity = 0;
@@ -100,20 +100,20 @@ export class Hud {
       if (m.phase === 'planted') tl = c.explodeAt - now;
       this._set('timer', m.phase === 'end' || m.phase === 'over' ? '—' : fmtTime(tl));
       this.el.timer.classList.toggle('planted', m.phase === 'planted');
-      const side = m.sideOf(0) === 'atk' ? '공격' : '수비';
+      const side = m.sideOf(T) === 'atk' ? '공격' : '수비';
       const ph = m.phase === 'buy' ? ' · 구매 단계' : m.phase === 'planted' ? ' · 코어 설치됨' : '';
       this._set('round-info', `라운드 ${m.round}${m.overtime ? ' (연장)' : ''} · ${side}${ph}`);
-      this._set('score-ally', String(m.score[0]));
-      this._set('score-enemy', String(m.score[1]));
+      this._set('score-ally', String(m.score[T]));
+      this._set('score-enemy', String(m.score[1 - T]));
       const alive = [0, 0];
       for (const a of g.actors) if (a.alive) alive[a.team]++;
-      this._set('alive-ally', '●'.repeat(alive[0]) + '○'.repeat(Math.max(0, 5 - alive[0])));
-      this._set('alive-enemy', '●'.repeat(alive[1]) + '○'.repeat(Math.max(0, 5 - alive[1])));
+      this._set('alive-ally', '●'.repeat(alive[T]) + '○'.repeat(Math.max(0, 5 - alive[T])));
+      this._set('alive-enemy', '●'.repeat(alive[1 - T]) + '○'.repeat(Math.max(0, 5 - alive[1 - T])));
       this._set('credits', `¤ ${p.credits}`);
       this._set('phase-hint', m.phase === 'buy' ? `B: 구매창 · ${Math.ceil(m.timeLeft)}초 후 시작` : '');
       let core = '';
       if (p.hasCore) core = m.siteAt(p.pos) ? '◆ 코어 소지 — 4/F 길게 눌러 설치' : '◆ 코어 소지 중 (G: 버리기)';
-      else if (m.phase === 'planted' && m.sideOf(0) === 'def') core = `◆ 코어 ${c.site} 사이트 — 4/F 길게 눌러 해체`;
+      else if (m.phase === 'planted' && m.sideOf(T) === 'def') core = `◆ 코어 ${c.site} 사이트 — 4/F 길게 눌러 해체`;
       this._set('core-status', core);
     } else {
       this._set('timer', '연습');
@@ -231,11 +231,11 @@ export class Hud {
       ctx.fillStyle = 'rgba(170,160,210,0.55)';
       ctx.beginPath(); ctx.arc(X(sm.pos.x), Z(sm.pos.z), Math.max(1, sm.r * sm.scale * s), 0, Math.PI * 2); ctx.fill();
     }
-    const now = g.now;
+    const now = g.now, T = g.player.team;
     if (g.match) {
       const c = g.match.core;
       const cp = c.planted && !c.exploded ? c.plantPos : c.dropPos;
-      if (cp && (g.match.sideOf(0) === 'atk' || c.planted)) {
+      if (cp && (g.match.sideOf(T) === 'atk' || c.planted)) {
         ctx.fillStyle = Math.sin(now * 8) > 0 ? '#ff3355' : '#ffd166';
         ctx.beginPath(); ctx.moveTo(X(cp.x), Z(cp.z) - 5); ctx.lineTo(X(cp.x) + 5, Z(cp.z)); ctx.lineTo(X(cp.x), Z(cp.z) + 5); ctx.lineTo(X(cp.x) - 5, Z(cp.z)); ctx.fill();
       }
@@ -243,15 +243,15 @@ export class Hud {
     const enemyColor = g.settings.colorblind ? '#ffc400' : '#ff4655';
     for (const a of g.actors) {
       if (!a.alive) {
-        if (a.team === 0 && now - a.deathTime < 8) {
+        if (a.team === T && now - a.deathTime < 8) {
           ctx.strokeStyle = '#7fa8ff'; ctx.lineWidth = 2;
           const x = X(a.pos.x), z = Z(a.pos.z);
           ctx.beginPath(); ctx.moveTo(x - 3, z - 3); ctx.lineTo(x + 3, z + 3); ctx.moveTo(x + 3, z - 3); ctx.lineTo(x - 3, z + 3); ctx.stroke();
         }
         continue;
       }
-      const ally = a.team === 0;
-      if (!ally && !(now < a.spottedUntil || now < a.revealedUntil)) continue;
+      const ally = a.team === T;
+      if (!ally && !(now < a.spotted[T] || now < a.revealedUntil)) continue;
       const x = X(a.pos.x), z = Z(a.pos.z);
       ctx.fillStyle = a.isPlayer ? '#ffffff' : ally ? '#4d9bff' : enemyColor;
       ctx.beginPath(); ctx.arc(x, z, a.isPlayer ? 5 : 4, 0, Math.PI * 2); ctx.fill();
@@ -265,13 +265,14 @@ export class Hud {
   showScoreboard(v) { this.el.scoreboard.classList.toggle('hidden', !v); }
 
   renderScoreboard(g) {
+    const T = g.player.team;
     const rows = (team) => g.actors.filter((a) => a.team === team && !a.isTarget)
       .sort((a, b) => b.kills - a.kills)
-      .map((a) => `<tr class="${a.alive ? '' : 'dead'} ${a.isPlayer ? 'me' : ''}"><td><i style="background:${AGENTS[a.agentId].color}"></i>${esc(a.name)}</td><td>${AGENTS[a.agentId].name}</td><td>${a.kills}</td><td>${a.deaths}</td><td>${team === 0 ? '¤' + a.credits : ''}</td><td>${team === 0 && a.weapons.primary ? a.weapons.primary.def.name : ''}</td></tr>`).join('');
+      .map((a) => `<tr class="${a.alive ? '' : 'dead'} ${a.isPlayer ? 'me' : ''}"><td><i style="background:${AGENTS[a.agentId].color}"></i>${esc(a.name)}</td><td>${AGENTS[a.agentId].name}</td><td>${a.kills}</td><td>${a.deaths}</td><td>${team === T ? '¤' + a.credits : ''}</td><td>${team === T && a.weapons.primary ? a.weapons.primary.def.name : ''}</td></tr>`).join('');
     const m = g.match;
-    const html = `<h3>${m ? `아군 ${m.score[0]} : ${m.score[1]} 적` : '연습장'}</h3>
+    const html = `<h3>${m ? `아군 ${m.score[T]} : ${m.score[1 - T]} 적` : '연습장'}</h3>
       <table><thead><tr><th>이름</th><th>요원</th><th>K</th><th>D</th><th>크레딧</th><th>무기</th></tr></thead>
-      <tbody class="ally">${rows(0)}</tbody><tbody class="enemy">${rows(1)}</tbody></table>`;
+      <tbody class="ally">${rows(T)}</tbody><tbody class="enemy">${rows(1 - T)}</tbody></table>`;
     if (this.lastText.sb !== html) { this.lastText.sb = html; this.el.scoreboard.innerHTML = html; }
   }
 

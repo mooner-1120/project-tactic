@@ -10,7 +10,8 @@ export class Actor {
     this.id = NEXT_ID++;
     this.name = name;
     this.team = team; // 0 = 플레이어 팀, 1 = 상대 팀
-    this.isPlayer = isPlayer;
+    this.isPlayer = isPlayer; // 이 클라이언트가 조종하는 액터 (렌더/HUD 관점)
+    this.human = isPlayer; // 사람이 조종 (시뮬레이션 관점: 온라인에서는 여러 명)
     this.agentId = agentId;
     this.isTarget = isTarget; // 연습장 표적
 
@@ -47,7 +48,7 @@ export class Actor {
     this.blindUntil = 0;
     this.blindDur = 1;
     this.revealedUntil = 0;
-    this.spottedUntil = 0;
+    this.spotted = [0, 0]; // 팀별 미니맵 노출 만료 시각
     this.slowUntil = 0;
     this.dashUntil = 0;
     this.dashDir = null;

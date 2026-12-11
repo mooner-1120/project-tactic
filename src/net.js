@@ -1,4 +1,4 @@
-// 게임 서버 WebSocket 연결 (Phase 4 기반). 현재는 핑 측정 + 룸 접속 클라이언트만 제공.
+// 게임 서버 WebSocket 연결: 핑 측정 + 온라인 룸(로비/매치) 클라이언트
 
 export function serverUrl() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -42,25 +42,35 @@ export function pingTest(done, count = 8) {
   ws.onerror = () => { clearTimeout(timer); finish(false); };
 }
 
-/** 룸 접속 클라이언트 (멀티플레이 개발용 골격) */
+/** 온라인 룸 연결. onMessage 하나로 모든 서버 메시지를 받는다 (게임 중에는 Game이 가로챈다). */
 export class NetClient {
-  constructor({ room = 'lobby', name = 'player', onMessage } = {}) {
+  constructor({ room = 'lobby', name = 'player', agentId } = {}) {
     this.ws = new WebSocket(serverUrl());
     this.id = null;
-    this.onMessage = onMessage;
-    this.ws.onopen = () => this.send({ t: 'join', room, name });
+    this.room = room;
+    this.onMessage = null; // 게임 진행 중 스냅샷 처리기
+    this.onLobbyMessage = null; // 로비/제어 메시지 처리기
+    this.onClose = null;
+    this.closed = false;
+    this.ws.onopen = () => {
+      this.send({ t: 'join', room, name });
+      if (agentId) this.send({ t: 'lobby', agentId });
+    };
     this.ws.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
-      if (msg.t === 'welcome') this.id = msg.id;
-      if (this.onMessage) this.onMessage(msg);
+      if (msg.t === 'welcome') { this.id = msg.id; this.room = msg.room; }
+      if (msg.t === 's') { if (this.onMessage) this.onMessage(msg); return; }
+      if (this.onLobbyMessage) this.onLobbyMessage(msg);
+    };
+    this.ws.onclose = () => {
+      if (this.closed) return;
+      this.closed = true;
+      if (this.onClose) this.onClose();
     };
   }
 
   send(obj) { if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(obj)); }
 
-  /** 입력 전송 (서버 권위 구조: 클라이언트는 입력만 보낸다) */
-  sendInput(seq, input) { this.send({ t: 'input', seq, ...input }); }
-
-  close() { this.ws.close(); }
+  close() { this.closed = true; try { this.ws.close(); } catch { /* 무시 */ } }
 }

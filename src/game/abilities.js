@@ -47,11 +47,11 @@ export class AbilitySystem {
     const ab = AGENTS[actor.agentId].abilities[key];
     if (!ab || !actor.alive) return false;
     if (g.match && (g.match.phase === 'buy' || g.match.phase === 'over')) {
-      if (actor.isPlayer) g.toast('구매 단계에는 스킬을 쓸 수 없습니다');
+      if (actor.human) g.toast(actor, '구매 단계에는 스킬을 쓸 수 없습니다');
       return false;
     }
     if (!this.canUse(actor, key)) {
-      if (actor.isPlayer) g.toast(ab.kind === 'ult' ? `궁극기 포인트 부족 (${actor.ult}/${ab.cost})` : `${ab.name}: 충전 없음`);
+      if (actor.human) g.toast(actor, ab.kind === 'ult' ? `궁극기 포인트 부족 (${actor.ult}/${ab.cost})` : `${ab.name}: 충전 없음`);
       return false;
     }
     const ok = this[ab.id](actor, ab, wish);
@@ -62,7 +62,7 @@ export class AbilitySystem {
       if (actor.abilityBought[key] > 0) actor.abilityBought[key]--;
       if (ab.kind === 'free') actor.cdReady[key] = g.now + ab.cooldown;
     }
-    g.audio.ability(ab.id);
+    g.emit({ k: 'snd', n: 'ability', id: ab.id, to: actor.id });
     return true;
   }
 
@@ -104,7 +104,7 @@ export class AbilitySystem {
 
   overdrive(actor) {
     actor.overdriveUntil = this.g.now + 10;
-    if (actor.isPlayer) this.g.message('오버드라이브', '이동·연사·재장전 속도 증가', '#ffb020', 1.5);
+    if (actor.human) this.g.message('오버드라이브', '이동·연사·재장전 속도 증가', '#ffb020', 1.5, actor);
   }
 
   // ---------------- 레이다 ----------------
@@ -142,7 +142,7 @@ export class AbilitySystem {
     g.view.tracer(g.muzzleOf(actor), end, 0x2ee6c8, 0.35);
     if (best) {
       this.reveal(best.e, 6);
-      if (actor.isPlayer) g.toast(`${best.e.name} 추적 중`);
+      if (actor.human) g.toast(actor, `${best.e.name} 추적 중`);
     }
   }
 
@@ -193,7 +193,7 @@ export class AbilitySystem {
       if (ang < bestAng) { bestAng = ang; best = s; }
     }
     if (!best) {
-      if (actor.isPlayer) g.toast('이동할 연막이 없습니다');
+      if (actor.human) g.toast(actor, '이동할 연막이 없습니다');
       return false;
     }
     let to = { x: a.point.x - a.d.x * 0.8, y: 1.3, z: a.point.z - a.d.z * 0.8 };
@@ -224,7 +224,7 @@ export class AbilitySystem {
     const g = this.g;
     const a = this._aim(actor, 10);
     if (!a.hit || a.hit.ground || a.hit.axis === 'y') {
-      if (actor.isPlayer) g.toast('벽을 조준해서 설치하세요 (10m 이내)');
+      if (actor.human) g.toast(actor, '벽을 조준해서 설치하세요 (10m 이내)');
       return false;
     }
     const n = { x: 0, y: 0, z: 0 };
@@ -233,7 +233,7 @@ export class AbilitySystem {
     const start = { x: a.point.x + n.x * 0.05, y, z: a.point.z + n.z * 0.05 };
     const hit2 = g.world.raycast(start, n, 14, false);
     if (!hit2) {
-      if (actor.isPlayer) g.toast('반대편 벽이 너무 멉니다');
+      if (actor.human) g.toast(actor, '반대편 벽이 너무 멉니다');
       return false;
     }
     const end = { x: start.x + n.x * hit2.t, y, z: start.z + n.z * hit2.t };
@@ -253,11 +253,11 @@ export class AbilitySystem {
     }
     if (!target) target = actor.hp < 100 ? actor : null;
     if (!target) {
-      if (actor.isPlayer) g.toast('회복할 대상이 없습니다');
+      if (actor.human) g.toast(actor, '회복할 대상이 없습니다');
       return false;
     }
     target.healPool = 60;
-    if (actor.isPlayer) g.toast(target === actor ? '자가 회복' : `${target.name} 회복`);
+    if (actor.human) g.toast(actor, target === actor ? '자가 회복' : `${target.name} 회복`);
   }
 
   turret(actor) {
@@ -379,7 +379,7 @@ export class AbilitySystem {
     g.audio.flashBang(e.pos, g.listener());
     for (const a of g.actors) {
       if (!a.alive) continue;
-      if (a === e.owner && !g.settings.flashSelf) continue;
+      if (a === e.owner && !(a.human && g.settings.flashSelf)) continue;
       const eye = a.eye();
       const dist = dist3(eye, e.pos);
       if (dist > 45 || !g.world.segmentClear(eye, e.pos)) continue;

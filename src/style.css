@@ -173,3 +173,22 @@ details.controls td:nth-child(odd) { color: var(--gold); font-weight: 700; }
 #result-table td, #result-table th { padding: 6px; border-bottom: 1px solid var(--line); text-align: left; }
 #loading { display: flex; align-items: center; justify-content: center; font-size: 20px; }
 @media (max-width: 900px) { .agents { grid-template-columns: repeat(2, 1fr); } .cats { grid-template-columns: repeat(2, 1fr); } }
+
+/* 온라인 */
+section.online { margin-top: 26px; border-top: 1px solid var(--line); padding-top: 18px; }
+.online-row { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+.online-row input { background: #18202a; border: 1px solid var(--line); color: inherit; padding: 8px 10px; border-radius: 6px; width: 150px; margin-left: 6px; }
+.online-row button { padding: 9px 18px; border-radius: 8px; }
+#online-status, #lobby-status { opacity: 0.8; font-size: 13px; }
+.lobby-teams { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 18px 0; }
+.lobby-team { background: #141a22; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-height: 180px; }
+.lobby-team h3 { display: flex; justify-content: space-between; align-items: center; margin: 0 0 8px; }
+.lobby-team.ally h3 { color: var(--ally); }
+.lobby-team.enemy h3 { color: var(--enemy); }
+.lobby-team h3 button { font-size: 12px; background: #232a35; border: 1px solid var(--line); padding: 5px 10px; border-radius: 6px; color: #fff; }
+.lobby-team ul { list-style: none; margin: 0; padding: 0; }
+.lobby-team li { padding: 6px 0; border-bottom: 1px solid #ffffff10; display: flex; justify-content: space-between; }
+.lobby-team li.me { font-weight: 800; }
+.lobby-team li small { opacity: 0.6; }
+.lobby-team li.bot { opacity: 0.4; }
+#lobby-host.locked { opacity: 0.45; pointer-events: none; }

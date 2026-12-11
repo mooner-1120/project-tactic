@@ -65,7 +65,7 @@
     <div class="menu-inner">
       <header>
         <h1>PROJECT <span>TACTIC</span></h1>
-        <p>5vs5 라운드제 전술 슈터 · 프로토타입 v0.1</p>
+        <p>5vs5 라운드제 전술 슈터 · 프로토타입 v0.2</p>
       </header>
       <section>
         <h3>모드</h3>
@@ -105,10 +105,20 @@
         </div>
       </section>
       <div class="start-row">
-        <button id="btn-start" class="primary big">게임 시작</button>
+        <button id="btn-start" class="primary big">싱글 게임 시작</button>
         <button id="btn-ping">서버 핑 테스트</button>
         <span id="ping-result"></span>
       </div>
+      <section class="online">
+        <h3>온라인 멀티플레이</h3>
+        <div class="online-row">
+          <label>닉네임 <input id="on-name" maxlength="16" placeholder="플레이어" /></label>
+          <label>방 코드 <input id="on-room" maxlength="32" placeholder="lobby" /></label>
+          <button id="btn-online" class="primary">방 입장</button>
+          <span id="online-status"></span>
+        </div>
+        <p class="hint">같은 방 코드로 들어온 친구와 팀을 나눠 플레이합니다. 빈 자리는 봇이 채우고, 위에서 고른 요원으로 입장합니다.</p>
+      </section>
       <details class="controls">
         <summary>조작법</summary>
         <table>
@@ -122,6 +132,35 @@
         </table>
         <p class="hint">움직이면서 쏘면 정확도가 크게 떨어집니다. 멈춰서 쏘세요 (카운터 스트레이프). Ctrl+W는 브라우저 탭을 닫으니 앉기는 Z 키를 추천합니다.</p>
       </details>
+    </div>
+  </div>
+
+  <div id="lobby" class="screen hidden">
+    <div class="menu-inner">
+      <header><h1>로비 <span id="lobby-room"></span></h1><p id="lobby-note"></p></header>
+      <div class="lobby-teams">
+        <div class="lobby-team ally"><h3>A팀 <button id="btn-team0">A팀으로</button></h3><ul id="lobby-t0"></ul></div>
+        <div class="lobby-team enemy"><h3>B팀 <button id="btn-team1">B팀으로</button></h3><ul id="lobby-t1"></ul></div>
+      </div>
+      <section>
+        <h3>요원</h3>
+        <div class="agents" id="lobby-agents"></div>
+      </section>
+      <section class="row" id="lobby-host">
+        <div>
+          <h3>모드</h3>
+          <div class="choices small" id="lobby-mode"><button data-v="quick">빠른 경기</button><button data-v="full">일반 경기</button></div>
+        </div>
+        <div>
+          <h3>봇 난이도</h3>
+          <div class="choices small" id="lobby-diff"><button data-v="easy">쉬움</button><button data-v="normal">보통</button><button data-v="hard">어려움</button></div>
+        </div>
+      </section>
+      <div class="start-row">
+        <button id="btn-lobby-start" class="primary big">매치 시작</button>
+        <button id="btn-lobby-leave">나가기</button>
+        <span id="lobby-status"></span>
+      </div>
     </div>
   </div>
 

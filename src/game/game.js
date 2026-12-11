@@ -1,51 +1,51 @@
-// 게임 오케스트레이터: 시뮬레이션 루프, 플레이어 입력, 사격 판정, 데미지, 구매, 렌더 연결
-import { World, MATERIALS } from '../../shared/world.js';
-import { NavGrid } from '../../shared/nav.js';
+// 클라이언트 게임: 입력 → (로컬 Sim | 서버) → 렌더/HUD/사운드.
+// - 싱글플레이: 브라우저 안에서 Sim을 직접 돌린다 (서버와 같은 코드 경로: 입력 명령 → Sim).
+// - 온라인: 서버 권위. 내 캐릭터는 클라이언트 예측 + 서버 보정(reconciliation),
+//   다른 캐릭터는 스냅샷 보간(100ms 지연), 사격 판정은 서버가 지연 보상으로 처리.
+import { World } from '../../shared/world.js';
 import { MAPS } from '../../shared/maps.js';
-import { WEAPONS, damageAt } from '../../shared/weapons.js';
-import { AGENTS, AGENT_LIST } from '../../shared/agents.js';
-import { ARMOR, ECONOMY, RULES, ULT_POINTS, applyArmor } from '../../shared/config.js';
-import { DEG, clamp, dirFromYawPitch, dist2, dist3, inRect, rayAABB, spreadDir, wrapAngle, yawPitchTo } from '../../shared/math.js';
+import { WEAPONS } from '../../shared/weapons.js';
+import { RULES } from '../../shared/config.js';
+import { DEG, clamp, dirFromYawPitch, dist2, inRect, rayAABB, spreadDir, wrapAngle, yawPitchTo } from '../../shared/math.js';
 import { Actor } from './actor.js';
 import { WeaponInstance } from './weapon.js';
 import { Match } from './match.js';
-import { BotBrain, BOT_NAMES } from './bot.js';
-import { AbilitySystem } from './abilities.js';
+import { BotBrain } from './bot.js';
+import { Sim } from './sim.js';
 import { View } from '../render/view.js';
 import { Input } from '../input.js';
 
-const shuffle = (arr) => { for (let i = arr.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [arr[i], arr[j]] = [arr[j], arr[i]]; } return arr; };
+const INTERP_DELAY = 0.1; // 다른 플레이어 보간 지연 (초)
+
+function lerpAngle(a, b, t) { return a + wrapAngle(b - a) * t; }
 
 export class Game {
-  constructor({ opts, settings, audio, hud, root, onExit }) {
+  /**
+   * opts.online === false: 싱글 (opts.mode/matchMode/agentId/difficulty/startSide)
+   * opts.online === true : net(NetClient), start(서버 start 메시지)
+   */
+  constructor({ opts, settings, audio, hud, root, net }) {
     this.opts = opts;
     this.settings = settings;
     this.audio = audio;
     this.hud = hud;
-    this.onExit = onExit;
-    this.mode = opts.mode; // 'match' | 'range'
-    this.map = MAPS[this.mode === 'range' ? 'range' : 'harbor'];
-    this.world = new World(this.map);
-    this.nav = this.mode === 'match' ? new NavGrid(this.world, 2) : null;
+    this.online = !!opts.online;
+    this.net = net || null;
+    this.paused = false;
+    this.running = false;
+    this.over = false;
+    this.spectate = null;
+    this.specAlly = null;
+    this.seq = 0;
+    this.clock = 0;
+    this.lastCam = { x: 0, y: 1.6, z: 0, yaw: 0, pitch: 0, vfov: 70, actor: null };
+
+    if (this.online) this._initOnline(opts.start);
+    else this._initLocal();
+
     this.view = new View(root, settings);
     this.view.buildWorld(this.world);
     this.input = new Input(this.view.canvas);
-    this.abilities = new AbilitySystem(this);
-    this.now = 0;
-    this.actors = [];
-    this.intel = [null, null];
-    this.teamPlan = [{}, {}];
-    this.paused = false;
-    this.running = false;
-    this.spectate = null;
-    this.specAlly = null;
-    this.spotTimer = 0;
-    this.rangeStats = { shots: 0, hits: 0, heads: 0, kills: 0 };
-    this.lastCam = { x: 0, y: 1.6, z: 0, yaw: 0, pitch: 0, vfov: 70, actor: null };
-    this.match = null;
-
-    this._setupActors();
-    if (this.mode === 'match') this.match = new Match(this, opts.matchMode || 'quick', opts.startSide || 'atk');
 
     this.input.onKey = (code) => this._onKey(code);
     this.input.onLockChange = (locked) => {
@@ -61,46 +61,69 @@ export class Game {
     window.addEventListener('beforeunload', this._beforeUnload);
   }
 
-  // ---------------- 셋업 ----------------
-  _setupActors() {
-    const names = shuffle([...BOT_NAMES]);
-    const agentIds = AGENT_LIST.map((a) => a.id);
-    this.player = new Actor({ name: '나', team: 0, isPlayer: true, agentId: this.opts.agentId || 'volt' });
-    this.actors.push(this.player);
-    if (this.mode === 'range') {
-      const sp = this.map.spawns.player;
-      this.player.pos = { x: sp.x, y: 0, z: sp.z };
-      this.player.yaw = sp.yaw;
-      this.player.credits = 99999;
-      this.player.ult = 99;
-      this.map.targets.forEach((t, i) => {
-        const a = new Actor({ name: `표적 ${i + 1}`, team: 1, agentId: agentIds[i % agentIds.length], isTarget: true });
-        a.pos = { x: t.x, y: 0, z: t.z };
-        a.home = t;
-        a.yaw = Math.PI;
-        this.actors.push(a);
-      });
-      return;
+  // ---------------- 초기화 ----------------
+  _initLocal() {
+    const o = this.opts;
+    this.sim = new Sim({
+      mode: o.mode, matchMode: o.matchMode, difficulty: o.difficulty, startSide: o.startSide,
+      settings: { flashSelf: this.settings.flashSelf },
+      humans: [{ key: 'me', name: '나', team: 0, agentId: o.agentId }],
+    });
+    this.player = this.sim.humanByKey.get('me');
+    this.player.isPlayer = true;
+    if (o.autoplay) { // 테스트: 플레이어도 봇이 조종
+      this.player.human = false;
+      this.player.brain = new BotBrain(this.player, this.sim, o.difficulty);
     }
-    if (this.opts.autoplay) this.player.brain = new BotBrain(this.player, this, this.opts.difficulty);
-    for (let i = 0; i < RULES.teamSize - 1; i++) {
-      const a = new Actor({ name: names.pop(), team: 0, agentId: agentIds[Math.floor(Math.random() * agentIds.length)] });
-      a.brain = new BotBrain(a, this, this.opts.difficulty);
-      this.actors.push(a);
-    }
-    for (let i = 0; i < RULES.teamSize; i++) {
-      const a = new Actor({ name: names.pop(), team: 1, agentId: agentIds[Math.floor(Math.random() * agentIds.length)] });
-      a.brain = new BotBrain(a, this, this.opts.difficulty);
-      this.actors.push(a);
-    }
+    this.world = this.sim.world;
+    this.map = this.sim.map;
+    this.actors = this.sim.actors;
+    this.match = this.sim.match;
+    this.abilities = this.sim.abilities;
+    this.rangeStats = this.sim.rangeStats;
   }
+
+  _initOnline(start) {
+    this.map = MAPS[start.map || 'harbor'];
+    this.world = new World(this.map);
+    this.match = new Match(this, start.matchMode || 'quick', 'atk');
+    this.abilities = { entities: [] };
+    this.rangeStats = null;
+    this.actors = start.actors.map((s) => {
+      const a = new Actor({ name: s.n, team: s.tm, agentId: s.g });
+      a.id = s.i;
+      a.interp = [];
+      return a;
+    });
+    this.byId = new Map(this.actors.map((a) => [a.id, a]));
+    this.player = this.byId.get(start.you);
+    this.player.isPlayer = true;
+    this.player.human = true;
+    this.entMap = new Map();
+    this.smokeMap = new Map();
+    this.pending = [];
+    this.outbox = [];
+    this.lastFlush = 0;
+    this.timeOffset = null;
+    this.latestServerT = 0;
+    this.renderT = 0;
+    this.smooth = { x: 0, y: 0, z: 0 };
+    this.lastLocalSwitch = -9;
+    this.lastLocalScope = -9;
+    this.lastRound = -1;
+    this.net.onMessage = (msg) => this._onNetMessage(msg);
+  }
+
+  get now() { return this.sim ? this.sim.now : this.clock; }
 
   start() {
     this.running = true;
     this.hud.reset();
     this.hud.show(true);
-    if (this.match) this.match.start();
-    else this.message('사격 연습장', 'B: 무기 선택 · 표적은 쓰러지면 다시 일어납니다', '#ffd166', 3);
+    if (this.sim) {
+      this.sim.start();
+      this._handleEvents(this.sim.drainEvents());
+    }
     this._last = performance.now();
     this._raf = requestAnimationFrame(this._loop);
   }
@@ -108,6 +131,7 @@ export class Game {
   destroy() {
     this.running = false;
     cancelAnimationFrame(this._raf);
+    if (this.net) this.net.onMessage = null;
     this.input.unlock();
     this.input.dispose();
     this.view.canvas.removeEventListener('click', this._mouseClickHandler);
@@ -118,115 +142,111 @@ export class Game {
   }
 
   setPaused(v) {
-    this.paused = v;
+    this.paused = v; // 온라인은 메뉴만 띄우고 서버 시뮬레이션은 계속 진행
     document.getElementById('pause').classList.toggle('hidden', !v);
     if (!v) this.input.lock();
   }
 
   _loop = (t) => {
     if (!this.running) return;
-    const dt = Math.max(0, Math.min(0.05, (t - this._last) / 1000));
+    const raw = Math.max(0, (t - this._last) / 1000);
+    const dt = Math.min(0.05, raw);
     this._last = t;
-    if (!this.paused) this.step(dt);
+    if (this.online) {
+      // 서버 시계와 맞추려면 실제 경과 시간을 그대로 써야 한다 (프레임 드랍 시에도)
+      this.clock += Math.min(raw, 1);
+      this._control(Math.min(raw, 0.1));
+      this._flush();
+      this._interpolate(dt);
+    } else if (!this.paused) {
+      this._control(dt);
+      this.sim.step(dt);
+      this._handleEvents(this.sim.drainEvents());
+    }
+    this._footsteps(dt);
     this.render(dt);
     this.input.endFrame();
     this._raf = requestAnimationFrame(this._loop);
   };
 
-  // ---------------- 이벤트/메시지 ----------------
+  // ---------------- 메시지 ----------------
   message(title, sub, color, dur) { this.hud.message(title, sub, color, dur); }
   toast(text) { this.hud.toast(text); }
-  teamMessage(team, title, sub) { if (team === 0) this.toast(`${title} — ${sub}`); }
-  teamEvent(team, kind) {
-    if (kind === 'coreDropped' && team === 0) this.toast('코어가 떨어졌습니다!');
-  }
-
   listener() { return { pos: { x: this.lastCam.x, y: this.lastCam.y, z: this.lastCam.z }, yaw: this.lastCam.yaw }; }
+  actorById(id) { return this.online ? this.byId.get(id) || null : this.sim.actorById(id); }
 
-  spot(enemy, byTeam, now, dur = 0.6) {
-    if (byTeam === 0) enemy.spottedUntil = Math.max(enemy.spottedUntil, now + dur);
-    this.intel[byTeam] = { pos: { x: enemy.pos.x, y: enemy.pos.y, z: enemy.pos.z }, time: now };
-  }
-
-  nearestAttackerToCore() {
-    const c = this.match.core;
-    if (!c.dropPos) return null;
-    let best = null, bd = Infinity;
-    for (const a of this.actors) {
-      if (!a.alive || a.isPlayer || this.match.sideOf(a.team) !== 'atk') continue;
-      const d = dist2(a.pos, c.dropPos);
-      if (d < bd) { bd = d; best = a; }
-    }
-    return best;
-  }
-
-  onRoundStart({ halfSwap, otSwap }) {
-    this.abilities.clear();
-    this.spectate = null;
-    this.specAlly = null;
-    this.intel = [null, null];
-    const m = this.match;
-    for (let team = 0; team < 2; team++) {
-      if (m.sideOf(team) === 'atk') {
-        this.teamPlan[team] = { site: Math.random() < 0.5 ? 'A' : 'B', executeAt: this.now + RULES.buyTime + 10 + Math.random() * 18 };
-      } else {
-        const ids = shuffle(this.actors.filter((a) => a.team === team).map((a) => a.id));
-        const nA = Math.random() < 0.5 ? 2 : 3;
-        const assign = new Map();
-        ids.forEach((id, i) => assign.set(id, i < nA ? 'A' : 'B'));
-        this.teamPlan[team] = { assign };
-      }
-    }
-    for (const a of this.actors) if (a.brain) a.brain.buy();
-    const side = m.sideOf(0) === 'atk' ? '공격' : '수비';
-    if (halfSwap) this.message('진영 교체', `이제 ${side} 진영입니다 · 크레딧 초기화`, '#ffd166', 3);
-    else if (otSwap) this.message(`연장전 · 라운드 ${m.round}`, `${side} · 크레딧 ${ECONOMY.overtime}`, '#ffd166', 3);
-    else this.message(`라운드 ${m.round}`, `${side} · 구매 단계 (B)`, '#ffffff', 2.5);
-    if (this.player.hasCore) setTimeout(() => this.toast('코어를 가지고 있습니다 — 사이트에서 4/F로 설치'), 2600);
-    this.audio.ui('round');
-  }
-
-  onLive() {
-    this.toggleBuy(false);
-    this.message('라운드 시작', '', '#ffffff', 1.2);
-  }
-
-  onPlant(actor, site) {
-    const atkIsUs = this.match.sideOf(0) === 'atk';
-    this.message(`코어 설치됨 — ${site}`, atkIsUs ? '45초 동안 코어를 지키세요' : '코어를 해체하세요!', atkIsUs ? '#ffd166' : '#ff6b6b', 2.5);
-  }
-
-  onRoundEnd(winner, reason) {
-    const won = winner === 0;
-    this.message(won ? '라운드 승리' : '라운드 패배', reason, won ? '#5cf28a' : '#ff6b6b', 3);
-    this.audio.ui('round');
-    const p = this.player;
-    p.lastLoadout = {
-      primary: p.weapons.primary?.def.id || null,
-      secondary: p.weapons.secondary?.def.id || 'pistol',
-      armor: p.armor > 25 ? 'armorHeavy' : p.armor > 0 ? 'armorLight' : null,
-    };
-  }
-
-  endMatch(winner) {
-    this.over = true;
-    this.input.unlock();
-    this.toggleBuy(false);
-    const m = this.match;
-    setTimeout(() => {
-      if (this.onMatchEnd) this.onMatchEnd({ win: winner === 0, score: m.score, history: m.history, player: this.player, actors: this.actors });
-    }, 1500);
-  }
-
-  explodeCore(pos) {
-    this.view.explosion(pos, RULES.explosionRadius);
-    this.audio.explosion(pos, this.listener());
-    for (const a of this.actors) {
-      if (!a.alive) continue;
-      const d = dist3(a.pos, pos);
-      if (d < RULES.explosionRadius) {
-        const dmg = d < RULES.explosionRadius * 0.6 ? 999 : 100 * (1 - d / RULES.explosionRadius) * 2;
-        this.damage(a, dmg, null, 'body', { name: '코어 폭발' }, true);
+  /** Sim/서버 이벤트 → 렌더·사운드·HUD */
+  _handleEvents(events) {
+    const me = this.player;
+    const lis = this.listener();
+    for (const e of events) {
+      if (e.to != null && e.to !== me.id) continue;
+      if (e.team != null && e.team !== me.team) continue;
+      switch (e.k) {
+        case 'tracer': {
+          if (this.online && e.by === me.id) break; // 내 사격은 이미 예측으로 그림
+          const va = this.lastCam.actor;
+          const from = va && e.by === va.id && va.alive && va === me ? this._fpMuzzle(va) : e.a;
+          this.view.tracer(from, e.b, e.c, e.d);
+          break;
+        }
+        case 'impact': this.view.impact(e.p, e.ax, e.s); break;
+        case 'puff': this.view.puff(e.p, e.c, e.sz, e.d); break;
+        case 'ring': this.view.ring(e.p, e.r, e.c, e.d); break;
+        case 'flash': this.view.flashBurst(e.p); break;
+        case 'explosion': this.view.explosion(e.p, e.r); break;
+        case 'snd':
+          if (e.n === 'shot') {
+            if (e.by === me.id) {
+              if (this.online) break;
+              this.view.kick({ category: e.cat });
+              this.audio.shot({ category: e.cat }, e.p, lis, true);
+            } else this.audio.shot({ category: e.cat }, e.p, lis, false);
+          } else if (e.n === 'ability') this.audio.ability(e.id);
+          else if (e.n === 'round') this.audio.ui('round');
+          else if (this.audio[e.n]) this.audio[e.n](e.p, lis, e.f);
+          break;
+        case 'msg': this.hud.message(e.title, e.sub, e.color, e.dur); break;
+        case 'toast': this.hud.toast(e.text); break;
+        case 'hit':
+          this.hud.hitmarker(e.head, e.kill);
+          if (!e.kill) this.audio.hitmarker(e.head);
+          break;
+        case 'hurt':
+          this.audio.hurt();
+          if (e.from) {
+            const yp = yawPitchTo(me.pos, e.from);
+            this.hud.damageIndicator(-wrapAngle(yp.yaw - me.yaw));
+          }
+          break;
+        case 'kill': {
+          const killer = e.killer != null ? this.actorById(e.killer) : null;
+          const victim = this.actorById(e.victim);
+          if (!victim) break;
+          this.hud.killfeed(killer, victim, e.w, e.hs, me.team);
+          if (killer === me && victim !== me) this.audio.killConfirm();
+          if (victim === me) {
+            this.toggleBuy(false);
+            if (killer && killer !== me) this.spectate = { target: killer, until: this.now + 3 };
+            this.message('사망', killer ? `${killer.name} — ${e.w}` : e.w, '#ff6b6b', 2);
+          }
+          if (this.online) { victim.alive = false; victim.deathTime = this.clock; }
+          break;
+        }
+        case 'round':
+          this.spectate = null;
+          this.specAlly = null;
+          break;
+        case 'live': this.toggleBuy(false); break;
+        case 'matchEnd':
+          if (this.over) break;
+          this.over = true;
+          this.input.unlock();
+          this.toggleBuy(false);
+          setTimeout(() => {
+            if (this.onMatchEnd) this.onMatchEnd({ win: e.winner === me.team, score: [e.score[me.team], e.score[1 - me.team]], actors: this.actors, online: this.online });
+          }, 1500);
+          break;
       }
     }
   }
@@ -239,15 +259,20 @@ export class Game {
     else if (code === 'Escape' && this.hud.buyOpen) this.toggleBuy(false);
   }
 
+  canBuy(actor) {
+    if (!this.match) return true;
+    return this.match.phase === 'buy' && actor.alive && inRect(actor.pos, this.map.spawns[this.match.sideOf(actor.team)], 2);
+  }
+
   toggleBuy(v) {
     const open = v ?? !this.hud.buyOpen;
     if (open) {
-      if (this.match && !(this.match.phase === 'buy' && inRect(this.player.pos, this.map.spawns[this.match.sideOf(0)], 2))) {
+      if (!this.canBuy(this.player)) {
         if (v === undefined) this.toast('구매는 구매 단계에 스폰 지역에서만 가능합니다');
         return;
       }
-      if (!this.player.alive) return;
       this.hud.openBuy(this);
+      this._buySig = this._buySignature();
       this.input.unlock();
     } else if (this.hud.buyOpen) {
       this.hud.closeBuy();
@@ -255,10 +280,37 @@ export class Game {
     }
   }
 
-  updatePlayer(dt) {
+  buy(actor, id, fromUi = false) {
+    if (this.online) { this.net.send({ t: 'buy', id }); if (fromUi) this.audio.ui('buy'); return true; }
+    const ok = this.sim.buy(actor, id);
+    if (fromUi) this.audio.ui(ok ? 'buy' : 'deny');
+    return ok;
+  }
+
+  sell(actor, id) {
+    if (this.online) { this.net.send({ t: 'sell', id }); this.audio.ui('buy'); return true; }
+    const ok = this.sim.sell(actor, id);
+    this.audio.ui(ok ? 'buy' : 'deny');
+    return ok;
+  }
+
+  rebuy(actor) {
+    if (this.online) this.net.send({ t: 'rebuy' });
+    else { this.sim.rebuy(actor); this._handleEvents(this.sim.drainEvents()); }
+    this.audio.ui('buy');
+  }
+
+  _buySignature() {
+    const p = this.player;
+    return [p.credits, p.armor, p.charges.Q, p.charges.C, ...['primary', 'secondary'].map((s) => p.weapons[s]?.def.id)].join('|');
+  }
+
+  /** 키 입력 → 입력 명령(cmd). 싱글은 Sim에, 온라인은 예측 적용 후 서버로 보낸다. */
+  _control(dt) {
     const p = this.player, inp = this.input, now = this.now;
-    const locked = inp.locked || this.opts.test;
-    // 시점
+    this.hud.showScoreboard(inp.down('Tab'));
+    if (!this.online && !p.human) return; // 자동 플레이
+    const usable = (inp.locked || this.opts.test) && !this.hud.buyOpen && !this.paused;
     if (inp.locked && !this.hud.buyOpen) {
       const w = p.weapon();
       const zoom = p.scoped ? (w.def.zoom || 1) : 1;
@@ -266,73 +318,70 @@ export class Game {
       p.yaw = wrapAngle(p.yaw - inp.dx * sens);
       p.pitch = clamp(p.pitch - inp.dy * sens, -1.5, 1.5);
     }
-    this.hud.showScoreboard(inp.down('Tab'));
-    if (p.brain) return; // 자동 플레이(테스트)
     if (!p.alive) {
       if (inp.click(0)) this._nextSpectate();
       return;
     }
-    const usable = locked && !this.hud.buyOpen;
-
-    // 이동
-    let f = 0, r = 0;
-    if (inp.down('KeyW')) f += 1;
-    if (inp.down('KeyS')) f -= 1;
-    if (inp.down('KeyD')) r += 1;
-    if (inp.down('KeyA')) r -= 1;
-    const fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw), rx = Math.cos(p.yaw), rz = -Math.sin(p.yaw);
-    let wx = fx * f + rx * r, wz = fz * f + rz * r;
-    const wl = Math.hypot(wx, wz);
-    if (wl > 0) { wx /= wl; wz /= wl; }
-    p.walking = inp.down('ShiftLeft') || inp.down('ShiftRight');
-    p.crouch = inp.down('ControlLeft') || inp.down('KeyZ');
-
-    // 코어 설치 / 해체 (4 또는 F 길게)
-    if (this.match && (inp.down('Digit4') || inp.down('KeyF'))) {
-      const doing = p.hasCore ? this.match.tryPlant(p, dt) : this.match.tryDefuse(p, dt);
-      if (doing) { wx = 0; wz = 0; p.crouch = true; }
-      else if (inp.hit('Digit4') || inp.hit('KeyF')) {
+    const cmd = {
+      seq: ++this.seq, dt, f: 0, r: 0, yaw: p.yaw, pitch: p.pitch,
+      jump: false, crouch: false, walk: false, action: false, fire: false, reload: false, scope: false, drop: false, slot: null, abil: null,
+      vt: this.online ? this.renderT : null,
+    };
+    if (usable) {
+      if (inp.down('KeyW')) cmd.f += 1;
+      if (inp.down('KeyS')) cmd.f -= 1;
+      if (inp.down('KeyD')) cmd.r += 1;
+      if (inp.down('KeyA')) cmd.r -= 1;
+      cmd.walk = inp.down('ShiftLeft') || inp.down('ShiftRight');
+      cmd.crouch = inp.down('ControlLeft') || inp.down('KeyZ');
+      cmd.jump = inp.down('Space');
+      cmd.action = !!this.match && (inp.down('Digit4') || inp.down('KeyF'));
+      if (this.match && (inp.hit('Digit4') || inp.hit('KeyF')) && !this._canDoAction(p)) {
         if (p.hasCore) this.toast('사이트(A/B) 안에서만 설치할 수 있습니다');
         else if (this.match.phase === 'planted') this.toast('코어 가까이에서 해체하세요');
       }
+      cmd.drop = !!this.match && inp.hit('KeyG') && p.hasCore;
+      if (inp.hit('Digit1')) cmd.slot = 'primary';
+      if (inp.hit('Digit2')) cmd.slot = 'secondary';
+      if (inp.hit('Digit3')) cmd.slot = 'melee';
+      if (inp.wheel) {
+        const order = ['primary', 'secondary', 'melee'].filter((s) => p.weapons[s]);
+        const i = order.indexOf(p.slot);
+        cmd.slot = order[(i + (inp.wheel > 0 ? 1 : order.length - 1)) % order.length];
+      }
+      for (const k of ['Q', 'E', 'C', 'X']) if (inp.hit('Key' + k)) cmd.abil = k;
+      cmd.reload = inp.hit('KeyR');
+      cmd.scope = inp.click(2);
+      const w = p.weapon();
+      const phaseOk = !this.match || (this.match.phase !== 'buy' && this.match.phase !== 'over');
+      if (phaseOk && now >= p.switchUntil && !(cmd.action && this._canDoAction(p)) && !cmd.slot && inp.mouse(0) && (w.def.auto || inp.click(0))) {
+        if (!w.def.melee && w.mag === 0) { if (inp.click(0)) cmd.reload = true; }
+        else if (w.canFire(now)) cmd.fire = true;
+      }
     }
-    if (this.match && inp.hit('KeyG') && p.hasCore) { this.match.dropCore(p, true); this.toast('코어를 버렸습니다'); }
-
-    p.move(this.world, wx, wz, usable && inp.down('Space'), dt, now);
-
-    // 무기 교체
-    if (inp.hit('Digit1')) p.switchTo('primary', now);
-    if (inp.hit('Digit2')) p.switchTo('secondary', now);
-    if (inp.hit('Digit3')) p.switchTo('melee', now);
-    if (inp.wheel) {
-      const order = ['primary', 'secondary', 'melee'].filter((s) => p.weapons[s]);
-      const i = order.indexOf(p.slot);
-      p.switchTo(order[(i + (inp.wheel > 0 ? 1 : order.length - 1)) % order.length], now);
-    }
-
-    // 스킬
-    for (const k of ['Q', 'E', 'C', 'X']) {
-      if (usable && inp.hit('Key' + k)) this.abilities.use(p, k, { x: wx, z: wz });
-    }
-    if (this.mode === 'range') { // 연습장: 스킬 무제한
-      for (const k of ['Q', 'C']) { const ab = AGENTS[p.agentId].abilities[k]; if (ab.kind === 'buy') p.charges[k] = ab.max; }
-      p.ult = 99;
-    }
-
-    // 사격
-    const w = p.weapon();
-    if (inp.hit('KeyR') && w.startReload(now, now < p.overdriveUntil ? 1.5 : 1)) this.audio.reload();
-    if (usable && inp.click(2) && w.def.zoom) p.scoped = !p.scoped;
-    if (w.reloading) p.scoped = false;
-    const canShoot = usable && (!this.match || (this.match.phase !== 'buy' && this.match.phase !== 'over')) && now >= p.switchUntil && !p.doingAction;
-    if (canShoot && inp.mouse(0) && (w.def.auto || inp.click(0))) {
-      if (!w.def.melee && w.mag === 0) { if (inp.click(0) && w.startReload(now)) this.audio.reload(); }
-      else if (w.canFire(now)) this.fire(p);
+    if (this.online) {
+      this._predict(cmd, true);
+      this.pending.push(cmd);
+      if (this.pending.length > 240) this.pending.shift();
+      this.outbox.push(cmd);
+    } else {
+      if (cmd.reload && p.weapon().mag < p.weapon().def.mag && p.weapon().reserve > 0 && !p.weapon().reloading) this.audio.reload();
+      this.sim.queueInput(p, cmd);
     }
   }
 
+  _canDoAction(p) {
+    const m = this.match;
+    if (!m) return false;
+    if (m.phase === 'live' && p.hasCore) return !!m.siteAt(p.pos) && p.onGround;
+    if (m.phase === 'planted' && m.sideOf(p.team) === 'def' && m.core.plantPos) {
+      return dist2(p.pos, m.core.plantPos) <= 1.8 && Math.abs(p.pos.y - m.core.plantPos.y) <= 1.5;
+    }
+    return false;
+  }
+
   _nextSpectate() {
-    const allies = this.actors.filter((a) => a.team === 0 && a.alive && !a.isPlayer);
+    const allies = this.actors.filter((a) => a.team === this.player.team && a.alive && a !== this.player);
     if (!allies.length) return;
     const i = allies.indexOf(this.specAlly);
     this.specAlly = allies[(i + 1) % allies.length];
@@ -345,349 +394,253 @@ export class Game {
     const sp = this.spectate;
     if (sp && sp.target && this.now < sp.until) return sp.target;
     if (!this.specAlly || !this.specAlly.alive) {
-      this.specAlly = this.actors.find((a) => a.team === 0 && a.alive && !a.isPlayer) || null;
+      this.specAlly = this.actors.find((a) => a.team === p.team && a.alive && a !== p) || null;
     }
     return this.specAlly || p;
   }
 
-  // ---------------- 사격 / 판정 ----------------
-  muzzleOf(actor) {
+  _fpMuzzle(actor) {
     const d = dirFromYawPitch(actor.yaw, actor.pitch);
     const rx = Math.cos(actor.yaw), rz = -Math.sin(actor.yaw);
     const e = actor.eye();
-    if (actor === this.lastCam.actor && actor.alive) {
-      const side = this.settings.leftHand ? -1 : 1;
-      return { x: e.x + d.x * 0.6 + rx * 0.13 * side, y: e.y + d.y * 0.6 - 0.11, z: e.z + d.z * 0.6 + rz * 0.13 * side };
-    }
-    return { x: e.x + d.x * 0.55 + rx * 0.24, y: e.y - 0.3 + d.y * 0.55, z: e.z + d.z * 0.55 + rz * 0.24 };
+    const side = this.settings.leftHand ? -1 : 1;
+    return { x: e.x + d.x * 0.6 + rx * 0.13 * side, y: e.y + d.y * 0.6 - 0.11, z: e.z + d.z * 0.6 + rz * 0.13 * side };
   }
 
-  fire(actor) {
-    const w = actor.weapon(), d = w.def, now = this.now;
-    const rateMult = now < actor.overdriveUntil ? 1.25 : 1;
-    const eye = actor.eye();
-    if (d.melee) {
-      const dir = dirFromYawPitch(actor.yaw, actor.pitch);
-      w.onFire(now, rateMult);
-      this.traceShot(actor, eye, dir, d, d.range);
-      this.audio.shot(d, actor.pos, this.listener(), actor.isPlayer);
-      return;
+  // ---------------- 온라인: 예측 / 보정 / 보간 ----------------
+  /** 서버와 같은 규칙으로 내 캐릭터를 미리 움직인다. first=false 는 보정 후 재시뮬레이션 (이동만) */
+  _predict(cmd, first) {
+    const p = this.player, now = this.clock;
+    if (!p.alive) return;
+    if (first) {
+      if (cmd.slot && p.switchTo(cmd.slot, now)) this.lastLocalSwitch = now;
+      const w0 = p.weapon();
+      if (cmd.reload && w0.startReload(now, now < p.overdriveUntil ? 1.5 : 1)) this.audio.reload();
+      if (cmd.scope && w0.def.zoom) { p.scoped = !p.scoped; this.lastLocalScope = now; }
     }
-    const spread = w.spreadFor(actor, actor.scoped);
-    const base = dirFromYawPitch(actor.yaw + w.recoilYaw * DEG, actor.pitch + w.recoilPitch * DEG);
-    w.onFire(now, rateMult);
-    const muzzle = this.muzzleOf(actor);
-    let anyHit = false, head = false;
-    for (let i = 0; i < (d.pellets || 1); i++) {
+    const fx = -Math.sin(cmd.yaw), fz = -Math.cos(cmd.yaw), rx = Math.cos(cmd.yaw), rz = -Math.sin(cmd.yaw);
+    let wx = fx * cmd.f + rx * cmd.r, wz = fz * cmd.f + rz * cmd.r;
+    const wl = Math.hypot(wx, wz);
+    if (wl > 0) { wx /= wl; wz /= wl; }
+    p.walking = cmd.walk;
+    p.crouch = cmd.crouch;
+    if (cmd.action && this._canDoAction(p)) { wx = 0; wz = 0; p.crouch = true; }
+    p.move(this.world, wx, wz, cmd.jump, cmd.dt, now);
+    if (this.match.phase === 'buy') {
+      const sp = this.map.spawns[this.match.sideOf(p.team)];
+      p.pos.x = clamp(p.pos.x, sp.min.x - 1.5, sp.max.x + 1.5);
+      p.pos.z = clamp(p.pos.z, sp.min.z - 1.5, sp.max.z + 1.5);
+    }
+    if (!first) return;
+    const w = p.weapon();
+    w.update(now, cmd.dt);
+    if (cmd.fire) this._predictShot(p, w, now);
+  }
+
+  /** 내 사격의 즉시 피드백 (반동·총구 화염·트레이서·소리). 실제 판정은 서버. */
+  _predictShot(p, w, now) {
+    const d = w.def;
+    const eye = p.eye();
+    const spread = d.melee ? 0 : w.spreadFor(p, p.scoped);
+    const base = dirFromYawPitch(p.yaw + w.recoilYaw * DEG, p.pitch + w.recoilPitch * DEG);
+    w.onFire(now, now < p.overdriveUntil ? 1.25 : 1);
+    this.view.kick(d);
+    this.audio.shot(d, p.pos, this.listener(), true);
+    if (d.melee) return;
+    const muzzle = this._fpMuzzle(p);
+    for (let i = 0; i < Math.min(4, d.pellets || 1); i++) {
       const dir = spreadDir(base, spread);
-      const res = this.traceShot(actor, eye, dir, d);
-      if (res.hitActor) { anyHit = true; if (res.part === 'head') head = true; }
-      if (i < 4) this.view.tracer(muzzle, res.end, actor.team === 0 ? 0xffe08a : 0xffb08a, 0.05);
-    }
-    this.audio.shot(d, actor.pos, this.listener(), actor.isPlayer);
-    if (actor.isPlayer) {
-      this.view.kick(d);
-      if (this.mode === 'range') {
-        this.rangeStats.shots++;
-        if (anyHit) { this.rangeStats.hits++; if (head) this.rangeStats.heads++; }
-      }
-    } else if (actor.team === 1 && dist3(actor.pos, this.player.pos) < 45) {
-      actor.spottedUntil = Math.max(actor.spottedUntil, now + 0.6); // 총소리로 미니맵 노출
-    }
-    if (d.sniper && actor.isPlayer) actor.scoped = false; // 볼트액션: 발사 후 스코프 해제
-    if (!d.melee && w.mag === 0 && w.reserve > 0) w.startReload(now, now < actor.overdriveUntil ? 1.5 : 1);
-  }
-
-  /** 히트스캔 판정: 벽 관통(재질별 비용) → 캐릭터 히트박스(머리/몸/다리) → 설치물 */
-  traceShot(shooter, o, dir, def, maxRange) {
-    const range = maxRange ?? def.range ?? 200;
-    const hits = this.world.raycastAll(o, dir, range);
-    let budget = def.pen || 0;
-    let stopT = range, stopHit = null;
-    const pens = [];
-    for (const h of hits) {
-      if (h.ground) { stopT = h.t; stopHit = h; break; }
-      const thick = Math.max(0, Math.min(h.t1, range) - h.t);
-      const cost = thick * (MATERIALS[h.box.mat]?.pen ?? 1.6);
-      if (h.box.hp != null && h.box.team !== shooter.team) h.box.hp -= def.dmg.body;
-      if (!def.melee && pens.length < 1 && cost <= budget) {
-        budget -= cost;
-        pens.push(h.t);
-        this.view.impact({ x: o.x + dir.x * h.t, y: o.y + dir.y * h.t, z: o.z + dir.z * h.t }, h.axis, h.sign);
-        continue;
-      }
-      stopT = h.t; stopHit = h;
-      break;
-    }
-    let best = null;
-    for (const a of this.actors) {
-      if (a === shooter || !a.alive || a.team === shooter.team) continue;
-      // 레이와 캐릭터 중심 거리로 빠른 제외
-      const px = a.pos.x - o.x, pz = a.pos.z - o.z, py = a.pos.y + 0.9 - o.y;
-      const tp = px * dir.x + py * dir.y + pz * dir.z;
-      if (tp < -1 || tp > stopT + 1) continue;
-      const cx = o.x + dir.x * tp - a.pos.x, cy = o.y + dir.y * tp - a.pos.y - 0.9, cz = o.z + dir.z * tp - a.pos.z;
-      if (cx * cx + cy * cy + cz * cz > 2.5) continue;
-      for (const hb of a.hitboxes()) {
-        const r = rayAABB(o, dir, hb.min, hb.max, stopT);
-        if (r && r.t >= 0 && (!best || r.t < best.t)) best = { t: r.t, actor: a, part: hb.part };
-      }
-    }
-    for (const e of this.abilities.enemyTargets(shooter.team)) {
-      const hb = this.abilities.hitbox(e);
-      const r = rayAABB(o, dir, hb.min, hb.max, stopT);
-      if (r && r.t >= 0 && (!best || r.t < best.t)) best = { t: r.t, ent: e };
-    }
-    if (best) {
-      let mult = 1;
-      for (const pt of pens) if (pt < best.t) mult *= 0.5;
-      const end = { x: o.x + dir.x * best.t, y: o.y + dir.y * best.t, z: o.z + dir.z * best.t };
-      if (best.actor) {
-        const dmg = damageAt(def, best.part, best.t) * mult;
-        this.view.puff(end, best.part === 'head' ? 0xffffff : 0xff7a7a, best.part === 'head' ? 0.35 : 0.22, 0.15);
-        this.damage(best.actor, dmg, shooter, best.part, def);
-        return { end, hitActor: true, part: best.part };
-      }
-      this.abilities.damageEntity(best.ent, def.dmg.body * mult);
-      return { end, hitEnt: true };
-    }
-    const end = { x: o.x + dir.x * stopT, y: o.y + dir.y * stopT, z: o.z + dir.z * stopT };
-    if (stopHit) this.view.impact(end, stopHit.axis, stopHit.sign);
-    return { end };
-  }
-
-  damage(victim, amount, attacker, part, def, ignoreArmor = false) {
-    if (!victim.alive || amount <= 0) return;
-    amount *= this.abilities.damageMult(victim);
-    if (victim.armor > 0 && !ignoreArmor) {
-      const r = applyArmor(victim.armor, amount);
-      victim.armor = r.armor;
-      amount = r.hpDamage;
-    }
-    victim.hp -= amount;
-    const src = attacker?.pos;
-    const credited = attacker ? (attacker.owner || attacker) : null;
-    victim.lastDamage = { by: credited, time: this.now, from: src ? { x: src.x, y: src.y, z: src.z } : null };
-    if (victim.isPlayer) {
-      this.audio.hurt();
-      if (src) {
-        const yp = yawPitchTo(victim.pos, src);
-        this.hud.damageIndicator(-wrapAngle(yp.yaw - victim.yaw));
-      }
-    }
-    const killed = victim.hp <= 0;
-    if (credited && credited.isPlayer && attacker !== victim) {
-      this.hud.hitmarker(part === 'head', killed);
-      if (!killed) this.audio.hitmarker(part === 'head');
-    }
-    if (killed) this.kill(victim, attacker, def, part === 'head');
-  }
-
-  kill(victim, attacker, def, headshot) {
-    const now = this.now;
-    victim.alive = false;
-    victim.hp = 0;
-    victim.deathTime = now;
-    victim.deaths++;
-    victim.scoped = false;
-    const killer = attacker ? (attacker.owner || attacker) : null;
-    victim.killer = killer;
-    if (killer && killer !== victim && killer.team !== victim.team) {
-      killer.kills++;
-      killer.roundKills++;
-      if (this.match) {
-        killer.credits = Math.min(ECONOMY.max, killer.credits + ECONOMY.kill);
-        killer.ult += ULT_POINTS.kill;
-      }
-      if (now < killer.overdriveUntil) killer.overdriveUntil += 3;
-      if (killer.isPlayer) this.audio.killConfirm();
-    }
-    if (this.match) {
-      victim.ult += ULT_POINTS.death;
-      if (victim.hasCore) this.match.dropCore(victim);
-    }
-    const wname = attacker?.isTurret ? '자동 터렛' : def?.name || '?';
-    this.hud.killfeed(killer, victim, wname, headshot, 0);
-    if (victim.isPlayer) {
-      this.toggleBuy(false);
-      if (killer && killer !== victim && killer.alive !== undefined) this.spectate = { target: killer, until: now + 3 };
-      this.message('사망', killer ? `${killer.name} — ${wname}` : wname, '#ff6b6b', 2);
-    }
-    if (victim.isTarget) {
-      this.rangeStats.kills++;
-      victim.respawnAt = now + 1.5;
-    }
-  }
-
-  // ---------------- 구매 ----------------
-  _canBuy(actor) {
-    if (!this.match) return true;
-    return this.match.phase === 'buy' && actor.alive && inRect(actor.pos, this.map.spawns[this.match.sideOf(actor.team)], 2);
-  }
-
-  buy(actor, id, fromUi = false) {
-    if (!this._canBuy(actor)) return false;
-    const round = this.match ? this.match.round : 0;
-    const free = !this.match;
-    const ok = (() => {
-      const d = WEAPONS[id];
-      if (d) {
-        const cur = actor.weapons[d.slot];
-        if (cur && cur.def.id === id) return false;
-        const refund = cur && cur.boughtRound === round && !free ? cur.def.price : 0;
-        const cost = free ? 0 : d.price;
-        if (actor.credits + refund < cost) return false;
-        actor.credits += refund - cost;
-        const w = new WeaponInstance(d);
-        w.boughtRound = round;
-        w.prev = cur && cur.boughtRound === round ? cur.prev : cur;
-        actor.weapons[d.slot] = w;
-        if (d.slot === 'primary' || !actor.weapons.primary) { actor.slot = d.slot; actor.switchUntil = this.now + 0.3; }
-        return true;
-      }
-      const ar = ARMOR[id];
-      if (ar) {
-        if (actor.armorBoughtRound === round && !free) {
-          actor.credits += ARMOR[actor.armorBoughtId].price;
-          actor.armor = actor.armorPrev;
-          actor.armorBoughtRound = -1;
+      const hit = this.world.raycast(eye, dir, d.range);
+      let t = hit ? hit.t : d.range;
+      for (const a of this.actors) {
+        if (a === p || !a.alive || a.team === p.team) continue;
+        for (const hb of a.hitboxes()) {
+          const r = rayAABB(eye, dir, hb.min, hb.max, t);
+          if (r && r.t >= 0) t = r.t;
         }
-        if (actor.armor >= ar.value) return false;
-        const cost = free ? 0 : ar.price;
-        if (actor.credits < cost) return false;
-        actor.credits -= cost;
-        actor.armorPrev = actor.armor;
-        actor.armor = ar.value;
-        actor.armorBoughtRound = round;
-        actor.armorBoughtId = id;
-        return true;
       }
-      if (id === 'abQ' || id === 'abC') {
-        const k = id[2];
-        const ab = AGENTS[actor.agentId].abilities[k];
-        if (ab.kind !== 'buy' || actor.charges[k] >= ab.max) return false;
-        const cost = free ? 0 : ab.price;
-        if (actor.credits < cost) return false;
-        actor.credits -= cost;
-        actor.charges[k]++;
-        actor.abilityBought[k]++;
-        return true;
-      }
-      return false;
-    })();
-    if (fromUi) this.audio.ui(ok ? 'buy' : 'deny');
-    return ok;
+      this.view.tracer(muzzle, { x: eye.x + dir.x * t, y: eye.y + dir.y * t, z: eye.z + dir.z * t }, p.team === 0 ? 0xffe08a : 0xffb08a, 0.05);
+    }
+    if (d.sniper) p.scoped = false;
+    if (w.mag === 0 && w.reserve > 0) w.startReload(now);
   }
 
-  sell(actor, id) {
-    if (!this._canBuy(actor) || !this.match) return false;
-    const round = this.match.round;
-    const d = WEAPONS[id];
-    let ok = false;
-    if (d) {
-      const cur = actor.weapons[d.slot];
-      if (cur && cur.def.id === id && cur.boughtRound === round) {
-        actor.credits += d.price;
-        actor.weapons[d.slot] = cur.prev || (d.slot === 'secondary' ? new WeaponInstance(WEAPONS.pistol) : null);
-        actor.slot = actor.bestSlot();
-        ok = true;
+  _flush() {
+    if (!this.outbox.length) return;
+    const t = performance.now();
+    if (t - this.lastFlush < 15 && this.outbox.length < 4) return;
+    this.lastFlush = t;
+    this.net.send({ t: 'in', c: this.outbox });
+    this.outbox = [];
+  }
+
+  _onNetMessage(msg) {
+    if (msg.t === 's') this._applySnapshot(msg);
+  }
+
+  _applySnapshot(s) {
+    const c = this.clock;
+    // 서버 시계 추정
+    const sample = s.tm - c;
+    if (this.timeOffset == null || Math.abs(sample - this.timeOffset) > 1) this.timeOffset = sample;
+    else this.timeOffset += (sample - this.timeOffset) * 0.05;
+    this.latestServerT = Math.max(this.latestServerT, s.tm);
+    const R = (v) => c + (v || 0);
+
+    // 매치
+    const m = this.match;
+    if (s.mt) {
+      const mt = s.mt;
+      m.phase = mt.ph; m.phaseEnd = R(mt.tl); m.score = mt.sc; m.round = mt.rd; m.sides = mt.sd;
+      if (mt.mk && mt.mk !== m.modeKey && RULES.modes[mt.mk]) { m.modeKey = mt.mk; m.mode = RULES.modes[mt.mk]; }
+      const co = mt.co;
+      m.core.planted = co.pl; m.core.exploded = co.xp; m.core.site = co.st; m.core.plantPos = co.pp; m.core.dropPos = co.dp;
+      m.core.explodeAt = R(co.ex); m.core.plantedAt = R(co.pa);
+    }
+
+    // 액터
+    for (const sa of s.a) {
+      let a = this.byId.get(sa.i);
+      if (!a) {
+        a = new Actor({ name: sa.n, team: sa.tm, agentId: sa.g });
+        a.id = sa.i; a.interp = [];
+        this.actors.push(a); this.byId.set(a.id, a);
       }
-    } else if (ARMOR[id] && actor.armorBoughtRound === round && actor.armorBoughtId === id) {
-      actor.credits += ARMOR[id].price;
-      actor.armor = actor.armorPrev;
-      actor.armorBoughtRound = -1;
-      ok = true;
-    } else if (id === 'abQ' || id === 'abC') {
-      const k = id[2];
-      if (actor.abilityBought[k] > 0) {
-        actor.credits += AGENTS[actor.agentId].abilities[k].price;
-        actor.charges[k]--;
-        actor.abilityBought[k]--;
-        ok = true;
+      a.name = sa.n;
+      const alive = !!(sa.f & 1);
+      if (a.alive && !alive && a !== this.player) a.deathTime = R(sa.dt);
+      if (!alive && sa.dt != null) a.deathTime = R(sa.dt);
+      a.alive = alive;
+      a.revealedUntil = R(sa.rv);
+      a.spotted[this.player.team] = R(sa.sp);
+      a.kills = sa.k; a.deaths = sa.d;
+      if (a.team === this.player.team) { a.credits = sa.cr; a.hasCore = !!(sa.f & 16); }
+      if (a !== this.player) {
+        a.scoped = !!(sa.f & 4);
+        if (sa.pw !== undefined) a.weapons.primary = sa.pw ? (a.weapons.primary?.def.id === sa.pw ? a.weapons.primary : new WeaponInstance(WEAPONS[sa.pw])) : null;
+        a.interp.push({ t: s.tm, x: sa.x, y: sa.y, z: sa.z, yw: sa.yw, pt: sa.pt, c: !!(sa.f & 2) });
+        while (a.interp.length > 40) a.interp.shift();
+      } else {
+        this._reconcile(sa, s.me);
       }
     }
-    this.audio.ui(ok ? 'buy' : 'deny');
-    return ok;
+
+    // 설치물 / 연막
+    const seen = new Set();
+    for (const se of s.en) {
+      seen.add(se.i);
+      let e = this.entMap.get(se.i);
+      if (!e) {
+        e = { id: se.i, type: se.ty, team: se.tm, alive: true };
+        if (se.ty === 'tripwire') { e.a = se.a; e.b = se.bb; e.y = se.y; }
+        if (se.ty === 'barrier') {
+          e.box = { min: se.bx.mn, max: se.bx.mx, mat: 'shield', alive: true, hp: se.bx.hp, maxHp: se.bx.mh, team: se.tm };
+          this.world.dynamic.push(e.box);
+        }
+        this.entMap.set(se.i, e);
+      }
+      if (se.p) e.pos = se.p;
+      if (se.ty === 'turret') { e.aimYaw = se.ay; e.base = se.b; }
+      if (se.ty === 'zone') e.r = se.r;
+      if (e.box) e.box.hp = se.bx.hp;
+    }
+    for (const [id, e] of this.entMap) {
+      if (!seen.has(id)) { e.alive = false; if (e.box) e.box.alive = false; this.entMap.delete(id); }
+    }
+    this.abilities.entities = [...this.entMap.values()];
+    this.world.dynamic = this.world.dynamic.filter((b) => b.alive);
+    const seenS = new Set();
+    for (const ss of s.sm) {
+      seenS.add(ss.i);
+      let sm = this.smokeMap.get(ss.i);
+      if (!sm) { sm = { id: ss.i, r: ss.r, kind: ss.k, scale: 0, pos: ss.p }; this.smokeMap.set(ss.i, sm); }
+      sm.pos = ss.p; sm.scale = ss.s;
+    }
+    for (const id of [...this.smokeMap.keys()]) if (!seenS.has(id)) this.smokeMap.delete(id);
+    this.world.smokes = [...this.smokeMap.values()];
+
+    if (s.ev && s.ev.length) this._handleEvents(s.ev);
   }
 
-  rebuy(actor) {
-    const lo = actor.lastLoadout;
-    if (!lo) { this.toast('이전 라운드 구성이 없습니다'); return; }
-    if (lo.primary && !actor.weapons.primary) this.buy(actor, lo.primary);
-    if (lo.secondary && lo.secondary !== 'pistol' && actor.weapons.secondary?.def.id === 'pistol') this.buy(actor, lo.secondary);
-    if (lo.armor) this.buy(actor, lo.armor);
-    this.audio.ui('buy');
+  /** 서버 상태로 내 캐릭터를 맞추고, 아직 확인 안 된 입력을 다시 적용 */
+  _reconcile(sa, me) {
+    const p = this.player, c = this.clock;
+    const R = (v) => c + (v || 0);
+    const alive = !!(sa.f & 1);
+    const revived = alive && !p.alive;
+    p.alive = alive;
+    if (!me) return;
+    p.hp = me.hp; p.armor = me.ar; p.credits = me.cr; p.ult = me.ul;
+    p.charges = me.ch;
+    p.cdReady = { Q: R(me.cd.Q), E: R(me.cd.E), C: R(me.cd.C) };
+    if (me.bl > 0 && R(me.bl) > p.blindUntil + 0.05) { p.blindUntil = R(me.bl); p.blindDur = me.bd; }
+    if (!me.bl) p.blindUntil = 0;
+    p.overdriveUntil = R(me.od); p.slowUntil = R(me.sw); p.dashUntil = R(me.ds); p.dashDir = me.dd;
+    p.plantProgress = me.pp; p.defuseProgress = me.dp; p.doingAction = !!me.da;
+    p.armorBoughtId = me.ab; p.hasCore = !!me.hc;
+    const newRound = this.match.round !== this.lastRound;
+    this.lastRound = this.match.round;
+
+    // 무기 (예측한 탄약은 최근 사격이 없을 때만 서버 값으로 덮어씀)
+    for (const slot of ['primary', 'secondary', 'melee']) {
+      const sw = me.ws[slot];
+      if (!sw) { p.weapons[slot] = null; continue; }
+      let w = p.weapons[slot];
+      if (!w || w.def.id !== sw[0]) { w = new WeaponInstance(WEAPONS[sw[0]]); p.weapons[slot] = w; }
+      const quiet = c - w.lastShot > 0.5;
+      if (quiet || newRound) {
+        w.mag = sw[1]; w.reserve = sw[2];
+        if (sw[3] >= 0 && !w.reloading) { w.reloading = true; w.reloadStart = c; w.reloadEnd = c + sw[3]; }
+        if (sw[3] < 0 && w.reloading && c - w.reloadStart > 0.3) w.reloading = false;
+      }
+    }
+    if (!p.weapons[p.slot] || (c - this.lastLocalSwitch > 0.4 && p.slot !== me.sl)) p.slot = me.sl;
+    if (c - this.lastLocalScope > 0.4) p.scoped = !!me.sc;
+
+    // 위치 보정 + 재시뮬레이션
+    const before = { x: p.pos.x, y: p.pos.y, z: p.pos.z };
+    p.pos = { x: sa.x, y: sa.y, z: sa.z };
+    p.vel = { x: me.vx, y: me.vy, z: me.vz };
+    p.onGround = !!me.og;
+    if (!alive) { p.yaw = p.yaw; this.pending = []; return; }
+    if (revived || newRound) { p.yaw = sa.yw; p.pitch = sa.pt; this.pending = this.pending.filter((x) => x.seq > me.ack); }
+    this.pending = this.pending.filter((x) => x.seq > me.ack);
+    for (const cmd of this.pending) this._predict(cmd, false);
+    const ex = before.x - p.pos.x, ey = before.y - p.pos.y, ez = before.z - p.pos.z;
+    if (!revived && !newRound && Math.hypot(ex, ey, ez) < 2) {
+      this.smooth.x += ex; this.smooth.y += ey; this.smooth.z += ez;
+    } else this.smooth = { x: 0, y: 0, z: 0 };
   }
 
-  // ---------------- 시뮬레이션 ----------------
-  step(dt) {
-    this.now += dt;
-    const now = this.now;
-    for (const a of this.actors) a.doingAction = false;
-    this.updatePlayer(dt);
+  /** 다른 캐릭터: INTERP_DELAY 만큼 과거 시점으로 스냅샷 사이를 보간 */
+  _interpolate(dt) {
+    if (this.timeOffset == null) return;
+    const est = this.clock + this.timeOffset;
+    this.renderT = Math.min(est - INTERP_DELAY, this.latestServerT);
+    const k = Math.exp(-dt * 12);
+    this.smooth.x *= k; this.smooth.y *= k; this.smooth.z *= k;
     for (const a of this.actors) {
-      if (a.brain && a.alive) a.brain.update(dt, now);
-      if (a.isTarget) this._updateTarget(a, dt, now);
-    }
-    for (const a of this.actors) {
-      a.weapon().update(now, dt);
-      if (a.healPool > 0 && a.alive) {
-        const amt = Math.min(a.healPool, 15 * dt);
-        a.hp = Math.min(100, a.hp + amt);
-        a.healPool = a.hp >= 100 ? 0 : a.healPool - amt;
+      if (a === this.player || !a.interp || !a.interp.length) continue;
+      const buf = a.interp;
+      let s0 = buf[0], s1 = buf[0];
+      for (let i = buf.length - 1; i >= 0; i--) {
+        if (buf[i].t <= this.renderT) { s0 = buf[i]; s1 = buf[Math.min(i + 1, buf.length - 1)]; break; }
       }
-    }
-    this.abilities.update(dt, now);
-    if (this.match) {
-      this.match.update();
-      this.match.resetIdleProgress();
-      if (this.match.phase === 'buy') this._spawnBarrier();
-    }
-    this._separate();
-    this._footsteps(dt);
-    this.spotTimer -= dt;
-    if (this.spotTimer <= 0) { this.spotTimer = 0.1; this._playerSpotting(now); }
-  }
-
-  _updateTarget(a, dt, now) {
-    if (!a.alive) {
-      if (now >= a.respawnAt) {
-        a.alive = true; a.hp = 100; a.armor = 0;
-        a.pos = { x: a.home.x, y: 0, z: a.home.z };
+      const t = s1.t > s0.t ? clamp((this.renderT - s0.t) / (s1.t - s0.t), 0, 1) : 1;
+      const nx = s0.x + (s1.x - s0.x) * t, ny = s0.y + (s1.y - s0.y) * t, nz = s0.z + (s1.z - s0.z) * t;
+      if (dt > 0) {
+        a.vel.x = (nx - a.pos.x) / dt; a.vel.z = (nz - a.pos.z) / dt;
+        if (Math.hypot(a.vel.x, a.vel.z) > 25) a.vel.x = a.vel.z = 0; // 텔레포트(리스폰)
       }
-      return;
-    }
-    if (a.home.strafe) {
-      const x = a.home.x + Math.sin(now * 1.3 + a.id) * a.home.strafe;
-      a.vel.x = (x - a.pos.x) / Math.max(dt, 1e-3);
-      a.pos.x = x;
-    }
-    a.crouch = a.id % 3 === 0 && Math.sin(now * 0.7 + a.id) > 0.6;
-  }
-
-  _spawnBarrier() {
-    for (const a of this.actors) {
-      const sp = this.map.spawns[this.match.sideOf(a.team)];
-      a.pos.x = clamp(a.pos.x, sp.min.x - 1.5, sp.max.x + 1.5);
-      a.pos.z = clamp(a.pos.z, sp.min.z - 1.5, sp.max.z + 1.5);
+      a.pos = { x: nx, y: ny, z: nz };
+      a.onGround = Math.abs(s1.y - s0.y) < 0.01;
+      a.yaw = lerpAngle(s0.yw, s1.yw, t);
+      a.pitch = s0.pt + (s1.pt - s0.pt) * t;
+      a.crouch = t < 0.5 ? s0.c : s1.c;
     }
   }
 
-  _separate() {
-    const list = this.actors.filter((a) => a.alive);
-    for (let i = 0; i < list.length; i++) {
-      for (let j = i + 1; j < list.length; j++) {
-        const a = list[i], b = list[j];
-        const dx = b.pos.x - a.pos.x, dz = b.pos.z - a.pos.z;
-        const d = Math.hypot(dx, dz);
-        if (d >= 0.6 || Math.abs(a.pos.y - b.pos.y) > 1.5) continue;
-        const push = (0.6 - d) / 2, nx = d > 1e-4 ? dx / d : 1, nz = d > 1e-4 ? dz / d : 0;
-        if (!a.isTarget) { a._stepAxis(this.world, 'x', -nx * push); a._stepAxis(this.world, 'z', -nz * push); }
-        if (!b.isTarget) { b._stepAxis(this.world, 'x', nx * push); b._stepAxis(this.world, 'z', nz * push); }
-      }
-    }
-  }
-
+  // ---------------- 사운드 / 렌더 ----------------
   _footsteps(dt) {
     const lis = this.listener();
     for (const a of this.actors) {
@@ -697,28 +650,16 @@ export class Game {
       a.stepAcc += dt;
       if (a.stepAcc < 0.34) continue;
       a.stepAcc = 0;
-      if (a.isPlayer && a === this.lastCam.actor) this.audio.selfStep();
+      if (a === this.player && a === this.lastCam.actor) this.audio.selfStep();
       else this.audio.step(a.pos, lis);
     }
   }
 
-  _playerSpotting(now) {
-    const p = this.player;
-    if (!p.alive) return;
-    const eye = p.eye();
-    for (const e of this.actors) {
-      if (!e.alive || e.team === 0) continue;
-      const yp = yawPitchTo(eye, e.chest());
-      if (Math.abs(wrapAngle(yp.yaw - p.yaw)) > 0.9) continue;
-      if (this.world.segmentClear(eye, e.head()) || this.world.segmentClear(eye, e.chest())) this.spot(e, 0, now);
-    }
-  }
-
-  // ---------------- 렌더 ----------------
   render(dt) {
     const va = this.viewActor();
     const p = this.player;
     const e = va.eye();
+    if (va === p && this.online) { e.x += this.smooth.x; e.y += this.smooth.y; e.z += this.smooth.z; }
     let yaw = va.yaw, pitch = va.pitch;
     if (va === p && p.alive) {
       const w = p.weapon();
@@ -734,18 +675,30 @@ export class Game {
     }
     const cam = { x: e.x, y: e.y, z: e.z, yaw, pitch, vfov, actor: va, showViewmodel: va === p && p.alive };
     this.lastCam = cam;
-    this.view.updateActors(this.actors, this.now, va, 0);
+    this.view.updateActors(this.actors, this.now, va, p.team);
     this.view.syncEntities(this.abilities.entities, this.world.smokes, this.now);
     this.view.updateCore(this.match?.core, this.now);
     this.view.render(cam, va, dt, this.now);
     this.hud.update(this, cam);
+    if (this.online && this.hud.buyOpen) {
+      const sig = this._buySignature();
+      if (sig !== this._buySig) { this._buySig = sig; this.hud.renderBuy(this); }
+    }
   }
 
   // ---------------- 테스트/디버그 ----------------
-  /** 시뮬레이션을 빠르게 진행 (헤드리스 테스트용) */
   advance(seconds, dt = 1 / 30) {
+    if (!this.sim) return;
     const n = Math.ceil(seconds / dt);
-    for (let i = 0; i < n && !this.over; i++) { this.step(dt); this.input.endFrame(); }
+    for (let i = 0; i < n && !this.over; i++) {
+      this._control(dt);
+      this.sim.step(dt);
+      this._handleEvents(this.sim.drainEvents());
+      this.input.endFrame();
+    }
   }
+
+  fire(actor) { if (this.sim) { this.sim.fire(actor); this._handleEvents(this.sim.drainEvents()); } }
 }
 
+export { RULES };

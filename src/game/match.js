@@ -64,7 +64,8 @@ export class Match {
       a.hasCore = false;
       a.plantProgress = 0;
       a.defuseProgress = 0;
-      a.blindUntil = a.revealedUntil = a.spottedUntil = a.slowUntil = a.dashUntil = a.overdriveUntil = 0;
+      a.spotted = [0, 0];
+      a.blindUntil = a.revealedUntil = a.slowUntil = a.dashUntil = a.overdriveUntil = 0;
       a.healPool = 0;
       a.roundKills = 0;
       a.scoped = false;
@@ -172,7 +173,7 @@ export class Match {
         a.hasCore = true;
         c.carrier = a;
         c.dropPos = null;
-        if (a.isPlayer) this.g.message('코어 획득', '사이트 안에서 4 또는 F를 눌러 설치', '#ffd166', 2);
+        if (a.human) this.g.message('코어 획득', '사이트 안에서 4 또는 F를 눌러 설치', '#ffd166', 2, a);
         return;
       }
     }
