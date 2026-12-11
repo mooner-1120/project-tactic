@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PROJECT TACTIC</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <div id="game-root"></div>
+
+  <!-- 화면 효과 -->
+  <div id="smoke-overlay" class="fx"></div>
+  <div id="blind" class="fx"></div>
+  <div id="damage-flash" class="fx"></div>
+  <div id="scope" class="fx hidden"><div class="ring"></div><i class="h"></i><i class="v"></i></div>
+
+  <!-- HUD -->
+  <div id="hud" class="hidden">
+    <canvas id="minimap" width="230" height="230"></canvas>
+    <div id="topbar">
+      <div class="team ally"><div id="score-ally" class="score">0</div><div id="alive-ally" class="alive"></div></div>
+      <div class="mid"><div id="timer">0:00</div><div id="round-info"></div></div>
+      <div class="team enemy"><div id="score-enemy" class="score">0</div><div id="alive-enemy" class="alive"></div></div>
+    </div>
+    <div id="phase-hint"></div>
+    <div id="killfeed"></div>
+    <div id="crosshair"><i class="t"></i><i class="b"></i><i class="l"></i><i class="r"></i><b></b></div>
+    <div id="hitmarker"><i></i><i></i><i></i><i></i></div>
+    <div id="dmg-indicators"></div>
+    <div id="center-msg"><div class="title"></div><div class="sub"></div></div>
+    <div id="toast"></div>
+    <div id="progress" class="hidden"><div class="label"></div><div class="bar"><i></i><s></s></div></div>
+    <div id="reload-hint"></div>
+    <div id="bottom-left">
+      <div id="core-status"></div>
+      <div id="credits"></div>
+    </div>
+    <div id="vitals">
+      <div class="hp"><span id="hp">100</span><small>체력</small></div>
+      <div class="armor"><span id="armor">0</span><small>방어구</small></div>
+    </div>
+    <div id="abilities"></div>
+    <div id="ammo">
+      <div id="weapon-name"></div>
+      <div class="cnt"><span id="mag">0</span><small id="reserve"></small></div>
+      <div id="slots"></div>
+    </div>
+    <div id="spectate" class="hidden"></div>
+    <div id="range-stats" class="hidden"></div>
+  </div>
+
+  <div id="buy-menu" class="panel hidden"></div>
+  <div id="scoreboard" class="panel hidden"></div>
+
+  <div id="pause" class="panel hidden">
+    <h2>일시 정지</h2>
+    <button id="btn-resume" class="primary">계속하기 (클릭)</button>
+    <button id="btn-quit">메인 메뉴로</button>
+    <p class="hint">ESC로 마우스 잠금이 풀리면 일시 정지됩니다.</p>
+  </div>
+
+  <!-- 메인 메뉴 -->
+  <div id="menu" class="screen">
+    <div class="menu-inner">
+      <header>
+        <h1>PROJECT <span>TACTIC</span></h1>
+        <p>5vs5 라운드제 전술 슈터 · 프로토타입 v0.1</p>
+      </header>
+      <section>
+        <h3>모드</h3>
+        <div class="choices" id="mode-choices">
+          <button data-v="quick" class="on">빠른 경기<small>5선승 · 4라운드 후 공수 교대</small></button>
+          <button data-v="full">일반 경기<small>13선승 · 12라운드 후 교대 · 연장</small></button>
+          <button data-v="range">사격 연습장<small>표적 사격 · 반동 연습</small></button>
+        </div>
+      </section>
+      <section>
+        <h3>요원</h3>
+        <div class="agents" id="agent-choices"></div>
+      </section>
+      <section class="row">
+        <div>
+          <h3>봇 난이도</h3>
+          <div class="choices small" id="diff-choices">
+            <button data-v="easy">쉬움</button><button data-v="normal" class="on">보통</button><button data-v="hard">어려움</button>
+          </div>
+        </div>
+        <div>
+          <h3>시작 진영</h3>
+          <div class="choices small" id="side-choices">
+            <button data-v="atk" class="on">공격</button><button data-v="def">수비</button>
+          </div>
+        </div>
+      </section>
+      <section>
+        <h3>설정</h3>
+        <div class="settings">
+          <label>마우스 감도 <input type="range" id="set-sens" min="0.1" max="3" step="0.05" /> <output id="out-sens"></output></label>
+          <label>시야각 (FOV) <input type="range" id="set-fov" min="90" max="120" step="1" /> <output id="out-fov"></output></label>
+          <label>볼륨 <input type="range" id="set-vol" min="0" max="1" step="0.05" /> <output id="out-vol"></output></label>
+          <label class="cb"><input type="checkbox" id="set-cb" /> 색약 모드 (적 노란색)</label>
+          <label class="cb"><input type="checkbox" id="set-left" /> 왼손 뷰모델</label>
+          <label class="cb"><input type="checkbox" id="set-flashself" /> 내 섬광탄에 나도 영향</label>
+        </div>
+      </section>
+      <div class="start-row">
+        <button id="btn-start" class="primary big">게임 시작</button>
+        <button id="btn-ping">서버 핑 테스트</button>
+        <span id="ping-result"></span>
+      </div>
+      <details class="controls">
+        <summary>조작법</summary>
+        <table>
+          <tr><td>WASD</td><td>이동</td><td>Shift</td><td>걷기 (조용히)</td></tr>
+          <tr><td>Ctrl / Z</td><td>앉기</td><td>Space</td><td>점프</td></tr>
+          <tr><td>좌클릭</td><td>사격</td><td>우클릭</td><td>조준 / 스코프</td></tr>
+          <tr><td>R</td><td>재장전</td><td>1 / 2 / 3, 휠</td><td>주무기 / 보조 / 나이프</td></tr>
+          <tr><td>Q E C</td><td>스킬</td><td>X</td><td>궁극기</td></tr>
+          <tr><td>4 / F (길게)</td><td>코어 설치·해체</td><td>G</td><td>코어 버리기</td></tr>
+          <tr><td>B</td><td>구매창</td><td>Tab</td><td>스코어보드</td></tr>
+        </table>
+        <p class="hint">움직이면서 쏘면 정확도가 크게 떨어집니다. 멈춰서 쏘세요 (카운터 스트레이프). Ctrl+W는 브라우저 탭을 닫으니 앉기는 Z 키를 추천합니다.</p>
+      </details>
+    </div>
+  </div>
+
+  <div id="result" class="screen hidden">
+    <div class="menu-inner">
+      <h1 id="result-title"></h1>
+      <p id="result-score"></p>
+      <div id="result-table"></div>
+      <button id="btn-menu" class="primary big">메인 메뉴</button>
+    </div>
+  </div>
+
+  <div id="loading" class="screen hidden"><p>로딩 중…</p></div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

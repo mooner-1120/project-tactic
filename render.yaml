@@ -1,0 +1,14 @@
+# Render Blueprint — 대시보드에서 "New > Blueprint"로 이 저장소를 연결하면 자동 생성됩니다.
+# 주의: Render 공개 서비스는 HTTP/WebSocket(TCP)만 지원 (UDP 불가) → WebSocket 기반 설계.
+services:
+  - type: web
+    name: project-tactic
+    runtime: node
+    region: singapore # 한국 리전 없음 → 싱가포르가 가장 가까움
+    plan: free # 플레이테스트 때는 상시 가동 유료 인스턴스(starter 등)로 변경 권장
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
